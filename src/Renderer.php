@@ -22,52 +22,12 @@ use DiceBear\Utils\Xml;
  */
 class Renderer
 {
-    /**
-     * The canonical track order, outermost wrapper to innermost. It mirrors
-     * the usual translate → rotate → scale transform composition. Every port
-     * must wrap in this exact order for the outputs to stay byte-identical.
-     */
-    private const TRACK_ORDER = [
-        'translateX',
-        'translateY',
-        'rotate',
-        'scaleX',
-        'scaleY',
-        'opacity',
-    ];
-
-    private const DIRECTION_CSS = [
-        'normal' => 'normal',
-        'reverse' => 'reverse',
-        'alternate' => 'alternate',
-        'alternateReverse' => 'alternate-reverse',
-    ];
-
-    private const EASING_KEYWORD_CSS = [
-        'linear' => 'linear',
-        'ease' => 'ease',
-        'easeIn' => 'ease-in',
-        'easeOut' => 'ease-out',
-        'easeInOut' => 'ease-in-out',
-        'hold' => 'step-end',
-    ];
-
     private Style $style;
     private Resolver $resolver;
     /** @var array<string, string> */
     private array $defs = [];
     private ?string $cachedSeedHash = null;
     private ?string $cachedInitials = null;
-    private ?string $cachedAnimationHash = null;
-    private ?string $cachedRandomSuffix = null;
-    /** @var list<string> */
-    private array $keyframesCss = [];
-    /** @var list<string> */
-    private array $animationCss = [];
-    /** @var array<string, string> */
-    private array $keyframesByContent = [];
-    private int $keyframesCounter = 0;
-    private int $animationClassCounter = 0;
 
     public function __construct(Style $style, Resolver $resolver)
     {
@@ -91,8 +51,6 @@ class Renderer
         $body = $this->applyRotate($body, $canvas);
         $body = $this->applyTranslate($body, $canvas);
         $body = $this->applyBorderRadius($background . $body, $canvas);
-
-        $this->registerAnimationStyle();
 
         $metadata = License::xml($this->style->meta());
         $defs = count($this->defs) > 0
@@ -268,31 +226,14 @@ class Renderer
     }
 
     /**
-     * Returns the hex string that separates this render from every other one
-     * under `idRandomization`, drawn once and cached. Uses `random_int()`
-     * intentionally — a PRNG-derived value would repeat for the same seed.
-     */
-    private function randomSuffix(): string
-    {
-        // 0..0xfffffe, matching the exclusive upper bound of the JS
-        // reference's floor(random() * 0xffffff).
-        return $this->cachedRandomSuffix ??= str_pad(
-            dechex(random_int(0, 0xfffffe)),
-            6,
-            '0',
-            STR_PAD_LEFT
-        );
-    }
-
-    /**
-     * Suffixes every `id` declaration and reference with the render's random
-     * suffix so that multiple instances of the same avatar do not collide in
-     * a shared document. The animation class and keyframe names carry the
-     * same suffix through {@see animationHash}.
+     * Suffixes every `id` declaration and reference with a random hex string
+     * so that multiple instances of the same avatar do not collide in a
+     * shared document. Uses `random_int()` intentionally — a PRNG-derived
+     * suffix would produce the same ID for the same seed.
      */
     private function randomizeIds(string $svg): string
     {
-        $suffix = $this->randomSuffix();
+        $suffix = str_pad(dechex(random_int(0, 0xffffff)), 6, '0', STR_PAD_LEFT);
         $ids = [];
 
         // The missing `u` modifier is deliberate. Without it PCRE reads `\b`
@@ -344,7 +285,7 @@ class Renderer
      * the shared `<defs>` block.
      *
      * Element names and attribute names are not escaped here — they are
-     * validated by StyleSchemaValidator against a strict allowlist schema (no
+     * validated by StyleValidator against a strict allowlist schema (no
      * `<script>`, no event handlers). Values are escaped via `Xml::escape()`.
      */
     private function renderSvgElement(Element $element): string
@@ -369,33 +310,26 @@ class Renderer
             return '';
         }
 
+        $attrs = $this->renderAttributes($element->attributes());
         $children = $this->renderElements($element->children());
 
-        // A wrapper whose children all rendered to nothing, because an
-        // optional component came up empty, has no content left to group.
-        // It draws nothing either way, but a masked group without content
-        // has an empty bounding box, and strict SVG parsers reject the
-        // whole document over it. Wrappers that carry an id stay, so
-        // references keep resolving.
-        $ownAttributes = $element->attributes();
-
-        if (strlen($children) === 0 && count($element->children()) > 0 && !isset($ownAttributes['id'])) {
-            return '';
-        }
-
-        // The animation switches are read once the element is known to
-        // render, after its children, so the resolved options record them in
-        // one order regardless of the attributes the element carries.
-        $active = $this->activeAnimations($element);
-        $attrs = $this->renderAttributes(
-            $this->attributesWithoutAnimatedOpacity($ownAttributes, $active),
-        );
-
         if (strlen($children) === 0) {
-            return $this->applyAnimations("<{$name}{$attrs}/>", $element, $active);
+            // A wrapper whose children all rendered to nothing, because an
+            // optional component came up empty, has no content left to group.
+            // It draws nothing either way, but a masked group without content
+            // has an empty bounding box, and strict SVG parsers reject the
+            // whole document over it. Wrappers that carry an id stay, so
+            // references keep resolving.
+            $ownAttributes = $element->attributes();
+
+            if (count($element->children()) > 0 && !isset($ownAttributes['id'])) {
+                return '';
+            }
+
+            return "<{$name}{$attrs}/>";
         }
 
-        return $this->applyAnimations("<{$name}{$attrs}>{$children}</{$name}>", $element, $active);
+        return "<{$name}{$attrs}>{$children}</{$name}>";
     }
 
     /**
@@ -457,8 +391,7 @@ class Renderer
         }
 
         $transforms = $this->buildTransforms($component);
-        $active = $this->activeAnimations($element);
-        $userAttributes = $this->attributesWithoutAnimatedOpacity($element->attributes(), $active);
+        $userAttributes = $element->attributes();
         $mergedAttributes = $userAttributes;
 
         if (count($transforms) > 0) {
@@ -473,14 +406,7 @@ class Renderer
 
         $attrs = $this->renderAttributes($mergedAttributes);
 
-        // `data-dicebear-component` names the part as referenced (an alias
-        // keeps its own name), so scripts and stylesheets need not
-        // parse the def ID format.
-        return $this->applyAnimations(
-            "<use{$attrs} href=\"#{$id}\" data-dicebear-component=\"{$componentName}\"/>",
-            $element,
-            $active,
-        );
+        return "<use{$attrs} href=\"#{$id}\"/>";
     }
 
     /**
@@ -682,346 +608,5 @@ class Renderer
         return $this->cachedSeedHash ??= Fnv1a::hex(
             ($this->style->meta()->source()->name() ?? '') . ':' . $this->resolver->seed()
         );
-    }
-
-    /**
-     * Returns the FNV-1a hex hash namespacing the animation class and
-     * keyframe names, cached after the first call. Extends the
-     * {@see hashSeed} input with the global speed and delay and with the
-     * state of every named timeline: two renders of the same avatar with
-     * different speeds or per-name switches inlined on one page must not
-     * select each other's rules, while identical renders sharing identical
-     * rules is harmless deduplication.
-     *
-     * Everything else about an avatar stays out of the hash, so two renders
-     * of the same style and seed that differ in any other option would share
-     * their names with different rule bodies. `idRandomization` is the way
-     * out of that collision, and it reaches the animation names through this
-     * input rather than through the id rewrite, which only knows
-     * `id`/`url(#…)`/`href`.
-     */
-    private function animationHash(): string
-    {
-        if ($this->cachedAnimationHash !== null) {
-            return $this->cachedAnimationHash;
-        }
-
-        $random = $this->resolver->idRandomization() ? ':' . $this->randomSuffix() : '';
-
-        // Every named timeline the style carries joins the hash with its
-        // state, `off` or the factor and offset it plays at, so two renders
-        // that differ only in a per-name animation option never share their
-        // rules. The style lists its names in byte order already.
-        $states = [];
-
-        foreach ($this->style->animationNames() as $name) {
-            $states[] = $this->resolver->animationPlays($name)
-                ? $name
-                    . ':' . Number::format($this->resolver->animationSpeedFor($name))
-                    . ':' . Number::format($this->resolver->animationDelayFor($name))
-                : $name . ':off';
-        }
-
-        $named = count($states) > 0 ? ':' . implode(',', $states) : '';
-
-        // Without the media query the rules apply to every viewer. A render
-        // that keeps the query must not pick them up on the same page, so the
-        // two get different names. The default adds nothing and leaves the
-        // hash as it was.
-        $motion = $this->resolver->animationRespectReducedMotion() ? '' : ':nomotionquery';
-
-        return $this->cachedAnimationHash = Fnv1a::hex(
-            ($this->style->meta()->source()->name() ?? '')
-            . ':' . $this->resolver->seed()
-            . ':' . Number::format($this->resolver->animationSpeed())
-            . ':' . Number::format($this->resolver->animationDelay())
-            . $named
-            . $motion
-            . $random
-        );
-    }
-
-    /**
-     * Returns the animation blocks of an element that play. The element check
-     * comes first: only styles that carry declarative animations may touch
-     * the options, so the resolved-options snapshot of every other avatar
-     * stays free of them.
-     *
-     * @return list<array<string, mixed>>
-     */
-    private function activeAnimations(Element $element): array
-    {
-        $animations = $element->animations();
-
-        if (count($animations) === 0) {
-            return $animations;
-        }
-
-        // The global switch is read first so it lands in the resolved options
-        // whenever a node carries animations, on or off. Named timelines then
-        // follow their own switch when the user set one.
-        $this->resolver->animation();
-
-        return array_values(array_filter(
-            $animations,
-            fn(array $animation) => $this->resolver->animationPlays($animation['name'] ?? null),
-        ));
-    }
-
-    /**
-     * Strips the `opacity` attribute an animated opacity track takes over.
-     *
-     * A track writes the opacity the author means, not a factor on top of the
-     * element's own value: an element hidden with `opacity="0"` is a resting
-     * state the animation replaces, the way a CSS animation on the element
-     * itself would. The attribute therefore moves to the animating wrapper,
-     * where the keyframes override it. With the animation off no wrapper
-     * exists and the attribute stays where it is.
-     *
-     * `$active` is the element's playing animations as `activeAnimations()`
-     * returns them, read once by the caller and shared with the wrapper step.
-     *
-     * @param array<string, mixed>|null $attributes
-     * @param list<array<string, mixed>> $active
-     * @return array<string, mixed>|null
-     */
-    private function attributesWithoutAnimatedOpacity(?array $attributes, array $active): ?array
-    {
-        if (!isset($attributes['opacity'])) {
-            return $attributes;
-        }
-
-        foreach ($active as $animation) {
-            if (isset($animation['tracks']['opacity'])) {
-                unset($attributes['opacity']);
-
-                return $attributes;
-            }
-        }
-
-        return $attributes;
-    }
-
-    /**
-     * Wraps an element's rendered markup in one `<g class="…">` per animation
-     * track and queues the matching CSS. A no-op when no animation plays on
-     * the element (`$active` empty) or its markup rendered to nothing (the
-     * empty-wrapper pruning then also prunes the animation).
-     *
-     * Wrapper nesting is block 0 outermost, and within a block the canonical
-     * track order (translate before rotate before scale, opacity innermost) —
-     * the composition contract the plugin for Figma maps onto node transforms.
-     *
-     * The element's own `opacity` rides on the innermost opacity wrapper as
-     * the resting value the keyframes then override.
-     *
-     * @param list<array<string, mixed>> $active
-     */
-    private function applyAnimations(string $markup, Element $element, array $active): string
-    {
-        if ($markup === '' || count($active) === 0) {
-            return $markup;
-        }
-
-        $classes = [];
-        $opacityWrapper = -1;
-
-        foreach ($active as $animation) {
-            foreach (self::TRACK_ORDER as $track) {
-                $trackData = $animation['tracks'][$track] ?? null;
-
-                if ($trackData !== null) {
-                    if ($track === 'opacity') {
-                        $opacityWrapper = count($classes);
-                    }
-
-                    $classes[] = $this->buildAnimationCss($animation, $track, $trackData['keyframes']);
-                }
-            }
-        }
-
-        $ownAttributes = $element->attributes();
-        $restingOpacity = $ownAttributes['opacity'] ?? null;
-        $result = $markup;
-
-        for ($i = count($classes) - 1; $i >= 0; $i--) {
-            $opacity = $i === $opacityWrapper && $restingOpacity !== null
-                ? $this->renderAttributes(['opacity' => $restingOpacity])
-                : '';
-
-            $result = "<g class=\"{$classes[$i]}\"{$opacity}>{$result}</g>";
-        }
-
-        return $result;
-    }
-
-    /**
-     * Generates the `@keyframes` block (deduplicated by content, so identical
-     * tracks on many elements share one block) and the class rule for a
-     * single track, and returns the class name.
-     *
-     * @param array<string, mixed> $animation
-     * @param list<array<string, mixed>> $keyframes
-     */
-    private function buildAnimationCss(array $animation, string $track, array $keyframes): string
-    {
-        $defaultEasing = $animation['easing'] ?? 'linear';
-        $body = $this->keyframesBody($track, $keyframes, $defaultEasing);
-
-        $keyframesName = $this->keyframesByContent[$body] ?? null;
-
-        if ($keyframesName === null) {
-            $keyframesName = 'dbk-' . $this->animationHash() . '-' . $this->keyframesCounter++;
-
-            $this->keyframesByContent[$body] = $keyframesName;
-            $this->keyframesCss[] = "@keyframes {$keyframesName}{" . $body . '}';
-        }
-
-        $speed = $this->resolver->animationSpeedFor($animation['name'] ?? null);
-        $duration = Number::format($animation['duration'] / $speed);
-        // The user's offset is in seconds of playback, so it is added after
-        // the speed has scaled the authored delay.
-        $delay = Number::format(
-            ($animation['delay'] ?? 0) / $speed + $this->resolver->animationDelayFor($animation['name'] ?? null),
-        );
-        $iterations = !isset($animation['iterations']) || $animation['iterations'] === 'infinite'
-            ? 'infinite'
-            : Number::format($animation['iterations']);
-        $direction = self::DIRECTION_CSS[$animation['direction'] ?? 'normal'];
-        $fill = $animation['fill'] ?? 'none';
-
-        // Only rotate and scale pivot around a point. Translation and opacity
-        // need no origin, so their rules skip the transform-box prefix.
-        $needsOrigin = $track === 'rotate' || $track === 'scaleX' || $track === 'scaleY';
-        $originCss = '';
-
-        if ($needsOrigin) {
-            $origin = $animation['origin'] ?? ['x' => 50, 'y' => 50];
-            $originX = Number::format($origin['x']);
-            $originY = Number::format($origin['y']);
-            $originCss = "transform-box:fill-box;transform-origin:{$originX}% {$originY}%;";
-        }
-
-        $className = 'dba-' . $this->animationHash() . '-' . $this->animationClassCounter++;
-        $easing = $this->easingCss($defaultEasing);
-
-        // The name comes last in the shorthand so it can never be mistaken
-        // for a keyword. All seven tokens are always emitted so every port
-        // serializes the same string.
-        $this->animationCss[] = ".{$className}{"
-            . "{$originCss}animation:{$duration}s {$easing} {$delay}s {$iterations} {$direction} {$fill} {$keyframesName}"
-            . '}';
-
-        return $className;
-    }
-
-    /**
-     * Serializes a track's keyframes to a `@keyframes` body. Endpoints are
-     * padded with copies of the nearest keyframe so the resting value holds
-     * outside the keyframed span, matching Figma's hold semantics. A
-     * keyframe's easing shapes the segment to the next keyframe and is
-     * emitted only when it differs from the block default (the rule's timing
-     * function covers the rest). The last keyframe has no following segment,
-     * so its easing is never emitted.
-     *
-     * @param list<array<string, mixed>> $keyframes
-     * @param string|array<string, int|float> $defaultEasing
-     */
-    private function keyframesBody(string $track, array $keyframes, string|array $defaultEasing): string
-    {
-        $list = $keyframes;
-
-        if ($list[0]['at'] > 0) {
-            array_unshift($list, ['at' => 0, 'value' => $list[0]['value']]);
-        }
-
-        $last = $list[count($list) - 1];
-
-        if ($last['at'] < 100) {
-            $list[] = ['at' => 100, 'value' => $last['value']];
-        }
-
-        $defaultCss = $this->easingCss($defaultEasing);
-        $count = count($list);
-        $steps = [];
-
-        foreach ($list as $index => $keyframe) {
-            $easingCss = isset($keyframe['easing']) && $index < $count - 1
-                ? $this->easingCss($keyframe['easing'])
-                : $defaultCss;
-            $timing = $easingCss !== $defaultCss
-                ? ";animation-timing-function:{$easingCss}"
-                : '';
-            $at = Number::format($keyframe['at']);
-
-            $steps[] = "{$at}%{" . $this->trackDeclaration($track, $keyframe['value']) . $timing . '}';
-        }
-
-        return implode('', $steps);
-    }
-
-    /**
-     * Returns the CSS declaration animating one track at one keyframe value.
-     */
-    private function trackDeclaration(string $track, int|float $value): string
-    {
-        $v = Number::format($value);
-
-        // @phpstan-ignore match.unhandled
-        return match ($track) {
-            'translateX' => "transform:translateX({$v}px)",
-            'translateY' => "transform:translateY({$v}px)",
-            'rotate' => "transform:rotate({$v}deg)",
-            'scaleX' => "transform:scaleX({$v})",
-            'scaleY' => "transform:scaleY({$v})",
-            'opacity' => "opacity:{$v}",
-        };
-    }
-
-    /**
-     * Serializes an easing to its CSS form. `hold` renders as `step-end`.
-     *
-     * @param string|array<string, int|float> $easing
-     */
-    private function easingCss(string|array $easing): string
-    {
-        if (is_string($easing)) {
-            return self::EASING_KEYWORD_CSS[$easing];
-        }
-
-        $x1 = Number::format($easing['x1']);
-        $y1 = Number::format($easing['y1']);
-        $x2 = Number::format($easing['x2']);
-        $y2 = Number::format($easing['y2']);
-
-        return "cubic-bezier({$x1}, {$y1}, {$x2}, {$y2})";
-    }
-
-    /**
-     * Registers the accumulated animation CSS as a single `<style>` entry in
-     * the shared `<defs>` block, wrapped in a reduced-motion media query so
-     * users who prefer reduced motion get the static avatar. With
-     * `animationRespectReducedMotion` off the rules stand without the query. A
-     * no-op when no animation CSS was produced.
-     */
-    private function registerAnimationStyle(): void
-    {
-        if (count($this->keyframesCss) === 0) {
-            return;
-        }
-
-        // An authored def may carry the id `animation-style`, so the CSS
-        // takes the next free key rather than replacing that def.
-        $key = 'animation-style';
-
-        while (array_key_exists($key, $this->defs)) {
-            $key .= '-';
-        }
-
-        $css = implode('', $this->keyframesCss) . implode('', $this->animationCss);
-
-        $this->defs[$key] = $this->resolver->animationRespectReducedMotion()
-            ? '<style>@media (prefers-reduced-motion:no-preference){' . $css . '}</style>'
-            : '<style>' . $css . '</style>';
     }
 }

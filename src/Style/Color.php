@@ -43,15 +43,4 @@ class Color
     {
         return $this->data['contrastTo'] ?? null;
     }
-
-    /**
-     * Returns the minimum contrast ratio this color should keep to other
-     * colors, keyed by their names, or an empty array when the field is unset.
-     *
-     * @return array<string, int|float>
-     */
-    public function minContrast(): array
-    {
-        return $this->data['minContrast'] ?? [];
-    }
 }
