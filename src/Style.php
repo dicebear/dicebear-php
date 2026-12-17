@@ -13,7 +13,7 @@ use DiceBear\Validator\StyleValidator;
 
 /**
  * Validated, lazily-decomposed wrapper around a style definition. Construction
- * runs the JSON Schema validator and stores a deep copy of the input so that
+ * runs the style validator and stores a deep copy of the input so that
  * later mutation of the source object cannot leak into the rendered avatar.
  */
 class Style
@@ -24,16 +24,19 @@ class Style
     private ?Canvas $canvas = null;
     /** @var array<string, Component>|null */
     private ?array $components = null;
+    /** @var array<string, list<array{component: string, variants: list<string>}>>|null */
+    private ?array $hiders = null;
     /** @var array<string, Color>|null */
     private ?array $colors = null;
+    private ?bool $hasAnimations = null;
+    /** @var list<string>|null */
+    private ?array $animationNames = null;
 
     public function __construct(mixed $data)
     {
         StyleValidator::validate($data);
 
         $this->data = is_array($data) ? $data : json_decode(json_encode($data), true);
-
-        $this->validateAliases();
     }
 
     /**
@@ -136,48 +139,85 @@ class Style
     }
 
     /**
-     * Verifies that every component declared via `extends` references an
-     * existing, non-alias component in the same `components` map. The schema
-     * itself cannot enforce cross-references between sibling keys.
+     * Returns the components that can hide the given one, each with the names
+     * of its variants that do. A variant hides what its `hides` list names. The
+     * name of a base component reaches its aliases too, the name of an alias
+     * reaches only that alias. Aliases of a hiding component hide as well,
+     * since they share its variants. The index is built once, on first access.
+     *
+     * @return list<array{component: string, variants: list<string>}>
      */
-    private function validateAliases(): void
+    public function hidersOf(string $name): array
     {
-        $components = $this->data['components'] ?? null;
+        $this->hiders ??= $this->buildHiders();
 
-        if ($components === null) {
-            return;
-        }
+        return $this->hiders[$name] ?? [];
+    }
 
-        $errors = [];
+    /**
+     * @return array<string, list<array{component: string, variants: list<string>}>>
+     */
+    private function buildHiders(): array
+    {
+        /** @var array<string, array<string, list<string>>> $index */
+        $index = [];
 
-        foreach ($components as $name => $data) {
-            if (!self::isAlias($data)) {
-                continue;
-            }
+        foreach ($this->components() as $hider => $component) {
+            foreach ($component->variants() as $variantName => $variant) {
+                foreach ($variant->hides() as $target) {
+                    foreach ($this->reachedBy($target) as $reached) {
+                        $variants = $index[$reached][(string) $hider] ?? [];
 
-            $target = $data['extends'];
-            $targetData = $components[$target] ?? null;
+                        if (!in_array((string) $variantName, $variants, true)) {
+                            $variants[] = (string) $variantName;
+                        }
 
-            if ($targetData === null) {
-                $errors[] = [
-                    'instancePath' => "/components/{$name}/extends",
-                    'message' => "references unknown component \"{$target}\"",
-                ];
-
-                continue;
-            }
-
-            if (self::isAlias($targetData)) {
-                $errors[] = [
-                    'instancePath' => "/components/{$name}/extends",
-                    'message' => "references alias \"{$target}\" — alias chains are not allowed",
-                ];
+                        $index[$reached][(string) $hider] = $variants;
+                    }
+                }
             }
         }
 
-        if (count($errors) > 0) {
-            throw new StyleValidationError($errors);
+        $hiders = [];
+
+        foreach ($index as $name => $byHider) {
+            foreach ($byHider as $component => $variants) {
+                $hiders[(string) $name][] = ['component' => (string) $component, 'variants' => $variants];
+            }
         }
+
+        return $hiders;
+    }
+
+    /**
+     * Returns the components a name in a `hides` list reaches: the component
+     * itself and, for a base component, its aliases. An unknown name reaches
+     * nothing.
+     *
+     * @return list<string>
+     */
+    private function reachedBy(string $target): array
+    {
+        $components = $this->components();
+        $component = $components[$target] ?? null;
+
+        if ($component === null) {
+            return [];
+        }
+
+        if ($component->extendsName() !== null) {
+            return [$target];
+        }
+
+        $reached = [];
+
+        foreach ($components as $name => $entry) {
+            if ((string) $name === $target || $entry->extendsName() === $target) {
+                $reached[] = (string) $name;
+            }
+        }
+
+        return $reached;
     }
 
     /**
@@ -186,6 +226,95 @@ class Style
     private static function isAlias(array $data): bool
     {
         return array_key_exists('extends', $data);
+    }
+
+    /**
+     * Walks every element in the definition — the canvas tree and every
+     * component variant tree — and invokes `$visit` with the element and its
+     * JSON pointer path.
+     *
+     * @param callable(array<string, mixed>, string): void $visit
+     */
+    private function visitElements(callable $visit): void
+    {
+        $walk = function (array $elements, string $path) use (&$walk, $visit): void {
+            foreach ($elements as $index => $element) {
+                $elementPath = "{$path}/{$index}";
+
+                $visit($element, $elementPath);
+
+                if (isset($element['children'])) {
+                    $walk($element['children'], "{$elementPath}/children");
+                }
+            }
+        };
+
+        $walk($this->data['canvas']['elements'], '/canvas/elements');
+
+        foreach ($this->data['components'] ?? [] as $name => $component) {
+            if (self::isAlias($component)) {
+                continue;
+            }
+
+            foreach ($component['variants'] as $variantName => $variant) {
+                $walk($variant['elements'], "/components/{$name}/variants/{$variantName}/elements");
+            }
+        }
+    }
+
+    /**
+     * Returns whether any element in the definition carries declarative
+     * animations. Computed once and cached. Consumed by the options
+     * descriptor to advertise the `animation` options only where they have an
+     * effect.
+     */
+    public function hasAnimations(): bool
+    {
+        if ($this->hasAnimations === null) {
+            $found = false;
+
+            $this->visitElements(function (array $element) use (&$found): void {
+                if (count($element['animations'] ?? []) > 0) {
+                    $found = true;
+                }
+            });
+
+            $this->hasAnimations = $found;
+        }
+
+        return $this->hasAnimations;
+    }
+
+    /**
+     * Returns the sorted distinct names of the definition's animation
+     * timelines. Computed once and cached. Consumed by the options descriptor
+     * so tooling can offer a switch, a speed and a delay per animation name.
+     * Sorted so every port reports the same order regardless of how it walks
+     * the definition.
+     *
+     * @return list<string>
+     */
+    public function animationNames(): array
+    {
+        if ($this->animationNames === null) {
+            $names = [];
+
+            $this->visitElements(function (array $element) use (&$names): void {
+                foreach ($element['animations'] ?? [] as $animation) {
+                    $name = $animation['name'] ?? null;
+
+                    if ($name !== null && !in_array($name, $names, true)) {
+                        $names[] = $name;
+                    }
+                }
+            });
+
+            sort($names, SORT_STRING);
+
+            $this->animationNames = $names;
+        }
+
+        return $this->animationNames;
     }
 
     /**

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DiceBear;
 
+use DiceBear\Utils\Text;
 use DiceBear\Validator\OptionsValidator;
 
 /**
@@ -26,6 +27,9 @@ class Options
     /** @var array<string, mixed> */
     private array $data;
 
+    /** The options that carry text of the caller's choosing. */
+    private const FREE_TEXT = ['seed', 'title'];
+
     /** @var list<array{category: string, value?: string, negated: bool}>|null */
     private ?array $tags = null;
 
@@ -34,6 +38,17 @@ class Options
      */
     public function __construct(array $data = [])
     {
+        // Ill-formed UTF-8 in the seed and the title becomes U+FFFD, the same
+        // text every other port reads. These two options carry text of the
+        // caller's choosing; the schema holds every other string to ASCII.
+        // The replacement runs before the validator, which encodes the
+        // options as JSON and cannot do that with ill-formed UTF-8 in them.
+        foreach (self::FREE_TEXT as $key) {
+            if (is_string($data[$key] ?? null)) {
+                $data[$key] = Text::wellFormed($data[$key]);
+            }
+        }
+
         OptionsValidator::validate($data);
 
         $this->data = $data;
@@ -46,7 +61,10 @@ class Options
 
     public function size(): ?int
     {
-        return $this->data['size'] ?? null;
+        $size = $this->data['size'] ?? null;
+
+        // The schema accepts 64.0 as an integer, json_decode keeps it a float.
+        return $size === null ? null : (int) $size;
     }
 
     public function idRandomization(): ?bool
@@ -105,6 +123,59 @@ class Options
     public function translateY(): ?array
     {
         return $this->toRange($this->data['translateY'] ?? null);
+    }
+
+    public function animation(): ?bool
+    {
+        return $this->data['animation'] ?? null;
+    }
+
+    /**
+     * Returns the `${name}Animation` switch for one animation name, or
+     * `null` when unset.
+     */
+    public function animationFor(string $name): ?bool
+    {
+        return $this->dynamic($name . 'Animation');
+    }
+
+    /** @return array{min: int|float, max: int|float}|null */
+    public function animationSpeed(): ?array
+    {
+        return $this->toRange($this->data['animationSpeed'] ?? null);
+    }
+
+    /**
+     * Returns the `${name}AnimationSpeed` option for one animation name as a
+     * range, or `null` when unset.
+     *
+     * @return array{min: int|float, max: int|float}|null
+     */
+    public function animationSpeedFor(string $name): ?array
+    {
+        return $this->toRange($this->dynamic($name . 'AnimationSpeed'));
+    }
+
+    /** @return array{min: int|float, max: int|float}|null */
+    public function animationDelay(): ?array
+    {
+        return $this->toRange($this->data['animationDelay'] ?? null);
+    }
+
+    /**
+     * Returns the `${name}AnimationDelay` option for one animation name as a
+     * range, or `null` when unset.
+     *
+     * @return array{min: int|float, max: int|float}|null
+     */
+    public function animationDelayFor(string $name): ?array
+    {
+        return $this->toRange($this->dynamic($name . 'AnimationDelay'));
+    }
+
+    public function animationRespectReducedMotion(): ?bool
+    {
+        return $this->data['animationRespectReducedMotion'] ?? null;
     }
 
     /**

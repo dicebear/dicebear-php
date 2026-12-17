@@ -427,10 +427,10 @@ class ResolverTest extends TestCase
         $this->assertSame(['#b55239', '#d6b370'], $resolver->color('hair'));
     }
 
-    public function testColorOrderFixedSortsStylePaletteInsteadOfVerbatim(): void
+    public function testColorOrderFixedKeepsStylePaletteInDefinitionOrder(): void
     {
-        // Without user-supplied colors, 'fixed' only skips the shuffle: the
-        // style palette keeps the canonical code-point sort, for every seed.
+        // Without user-supplied colors, 'fixed' uses the palette as the style
+        // lists it, for every seed.
         for ($i = 0; $i < 5; $i++) {
             $resolver = self::makeResolver(self::styleWithColors(), [
                 'seed' => "order-style-{$i}",
@@ -439,24 +439,24 @@ class ResolverTest extends TestCase
                 'skinColorOrder' => 'fixed',
             ]);
 
-            $this->assertSame(['#8d5524', '#d4a574', '#f0c8a0'], $resolver->color('skin'));
+            $this->assertSame(['#f0c8a0', '#d4a574', '#8d5524'], $resolver->color('skin'));
         }
     }
 
-    public function testColorOrderFixedKeepsContrastSortingForStylePalette(): void
+    public function testColorOrderFixedSkipsContrastSortingForStylePalette(): void
     {
-        // background.contrastTo = skin and no user-supplied background colors:
-        // the strongest-contrast candidate still comes first.
+        // background.contrastTo = skin: the contrast sort would put black
+        // first against a white skin, the fixed order keeps white first.
         $resolver = self::makeResolver(self::styleWithColors(), [
             'seed' => 'order-style-contrast',
-            'skinColor' => '#000000',
+            'skinColor' => '#ffffff',
             'backgroundColorOrder' => 'fixed',
         ]);
 
         $this->assertSame(['#ffffff'], $resolver->color('background'));
     }
 
-    public function testColorOrderFixedKeepsDefaultTwoStopsForStylePalette(): void
+    public function testColorOrderFixedDefaultsStopCountToPaletteSize(): void
     {
         $resolver = self::makeResolver(self::styleWithColors(), [
             'seed' => 'order-style-stops',
@@ -464,7 +464,7 @@ class ResolverTest extends TestCase
             'skinColorOrder' => 'fixed',
         ]);
 
-        $this->assertSame(['#8d5524', '#d4a574'], $resolver->color('skin'));
+        $this->assertSame(['#f0c8a0', '#d4a574', '#8d5524'], $resolver->color('skin'));
     }
 
     // componentTransform()
@@ -544,6 +544,183 @@ class ResolverTest extends TestCase
     {
         $resolver = self::makeResolver(self::styleWithComponents(), ['seed' => 'default-visible-test']);
         $this->assertNotNull($resolver->variant('eyes'));
+    }
+
+    // component hiding
+
+    private const HIDING_RECT = ['type' => 'element', 'name' => 'rect', 'attributes' => ['width' => '10', 'height' => '10']];
+
+    /**
+     * @param array<string, mixed> $variants
+     */
+    private static function hidingComponent(array $variants): array
+    {
+        return ['width' => 10, 'height' => 10, 'variants' => $variants];
+    }
+
+    /**
+     * @param list<string>|null $hides `null` builds the hat without `hides`
+     * @param array<string, mixed> $more
+     */
+    private static function hidingDefinition(?array $hides = ['beard'], array $more = []): array
+    {
+        $hood = ['elements' => [self::HIDING_RECT]];
+
+        if ($hides !== null) {
+            $hood['hides'] = $hides;
+        }
+
+        return [
+            'canvas' => ['width' => 10, 'height' => 10, 'elements' => []],
+            'components' => [
+                'hat' => self::hidingComponent(['hood' => $hood, 'none' => ['elements' => [self::HIDING_RECT]]]),
+                'beard' => self::hidingComponent([
+                    'full' => ['elements' => [self::HIDING_RECT]],
+                    'short' => ['elements' => [self::HIDING_RECT]],
+                ]),
+                ...$more,
+            ],
+        ];
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function hidingSeeds(): array
+    {
+        return array_map(static fn(int $i) => "hide-{$i}", range(0, 39));
+    }
+
+    public function testHidingHidesAComponentWhileTheHidingVariantIsPicked(): void
+    {
+        $style = new Style(self::hidingDefinition());
+        $picks = [];
+
+        foreach (self::hidingSeeds() as $seed) {
+            $resolver = self::makeResolver($style, ['seed' => $seed]);
+            $hat = $resolver->variant('hat');
+
+            $picks[$hat] = true;
+            $this->assertSame($hat === 'hood', $resolver->variant('beard') === null, $seed);
+        }
+
+        ksort($picks);
+        $this->assertSame(['hood', 'none'], array_keys($picks));
+    }
+
+    public function testHidingChangesNoOtherPick(): void
+    {
+        $hiding = new Style(self::hidingDefinition());
+        $plain = new Style(self::hidingDefinition(null));
+
+        foreach (self::hidingSeeds() as $seed) {
+            $a = self::makeResolver($hiding, ['seed' => $seed]);
+            $b = self::makeResolver($plain, ['seed' => $seed]);
+
+            $this->assertSame($b->variant('hat'), $a->variant('hat'), $seed);
+
+            if ($a->variant('hat') !== 'hood') {
+                $this->assertSame($b->variant('beard'), $a->variant('beard'), $seed);
+            }
+        }
+    }
+
+    public function testHidingDoesNotDependOnWhichComponentIsResolvedFirst(): void
+    {
+        $style = new Style(self::hidingDefinition());
+
+        foreach (self::hidingSeeds() as $seed) {
+            $first = self::makeResolver($style, ['seed' => $seed]);
+            $second = self::makeResolver($style, ['seed' => $seed]);
+            $beard = $first->variant('beard');
+
+            $second->variant('hat');
+            $this->assertSame($beard, $second->variant('beard'), $seed);
+        }
+    }
+
+    public function testHidingWinsOverTheProbabilityAndVariantOptions(): void
+    {
+        $resolver = self::makeResolver(new Style(self::hidingDefinition()), [
+            'seed' => 'hide-options',
+            'hatVariant' => 'hood',
+            'beardProbability' => 100,
+            'beardVariant' => 'full',
+        ]);
+
+        $this->assertNull($resolver->variant('beard'));
+    }
+
+    public function testHidingHidesNothingWhileTheHidingComponentIsInvisible(): void
+    {
+        $resolver = self::makeResolver(new Style(self::hidingDefinition()), [
+            'seed' => 'hide-invisible',
+            'hatVariant' => 'hood',
+            'hatProbability' => 0,
+        ]);
+
+        $this->assertNull($resolver->variant('hat'));
+        $this->assertNotNull($resolver->variant('beard'));
+    }
+
+    public function testHidingHidesTheAliasesOfABaseComponent(): void
+    {
+        $style = new Style(self::hidingDefinition(['beard'], ['beardEcho' => ['extends' => 'beard']]));
+        $resolver = self::makeResolver($style, ['seed' => 'hide-alias', 'hatVariant' => 'hood']);
+
+        $this->assertNull($resolver->variant('beard'));
+        $this->assertNull($resolver->variant('beardEcho'));
+    }
+
+    public function testHidingHidesOnlyTheAliasAnAliasNameNames(): void
+    {
+        $style = new Style(self::hidingDefinition(['beardEcho'], ['beardEcho' => ['extends' => 'beard']]));
+        $resolver = self::makeResolver($style, ['seed' => 'hide-alias', 'hatVariant' => 'hood']);
+
+        $this->assertNotNull($resolver->variant('beard'));
+        $this->assertNull($resolver->variant('beardEcho'));
+    }
+
+    public function testHidingHidesThroughAnAliasOfTheHidingComponent(): void
+    {
+        $style = new Style(self::hidingDefinition(['beard'], ['hatTwin' => ['extends' => 'hat']]));
+
+        foreach (self::hidingSeeds() as $seed) {
+            $resolver = self::makeResolver($style, ['seed' => $seed]);
+            $hidden = $resolver->variant('hat') === 'hood' || $resolver->variant('hatTwin') === 'hood';
+
+            $this->assertSame($hidden, $resolver->variant('beard') === null, $seed);
+        }
+    }
+
+    public function testHidingLeavesTheHiddenComponentOutOfTheResolvedSnapshot(): void
+    {
+        $resolver = self::makeResolver(new Style(self::hidingDefinition()), [
+            'seed' => 'hide-snapshot',
+            'hatVariant' => 'hood',
+        ]);
+
+        $resolver->variant('beard');
+        $this->assertArrayNotHasKey('beardVariant', $resolver->resolved());
+    }
+
+    public function testHidingEndsACycleThatSkippedValidation(): void
+    {
+        // The validator rejects this cycle, so build the style without it, as
+        // a definition that skipped validation would arrive.
+        $style = (new \ReflectionClass(Style::class))->newInstanceWithoutConstructor();
+        (new \ReflectionProperty(Style::class, 'data'))->setValue($style, [
+            'canvas' => ['width' => 10, 'height' => 10, 'elements' => []],
+            'components' => [
+                'a' => self::hidingComponent(['on' => ['elements' => [self::HIDING_RECT], 'hides' => ['b']]]),
+                'b' => self::hidingComponent(['on' => ['elements' => [self::HIDING_RECT], 'hides' => ['a']]]),
+            ],
+        ]);
+
+        $resolver = self::makeResolver($style, ['seed' => 'hide-cycle']);
+        $picks = [$resolver->variant('a'), $resolver->variant('b')];
+
+        $this->assertCount(1, array_filter($picks, static fn($pick) => $pick !== null));
     }
 
     // variant constraints
@@ -680,6 +857,122 @@ class ResolverTest extends TestCase
         } catch (CircularColorReferenceError $e) {
             $this->assertSame(['a', 'b', 'a'], $e->chain);
             $this->assertStringContainsString('a → b → a', $e->getMessage());
+        }
+    }
+
+    private const PALETTE = ['#241d22', '#b48c50', '#f1d792', '#dfb868', '#9b3025'];
+
+    /**
+     * Colors of `hair` over several seeds, as a sorted list of unique values.
+     *
+     * @param array<string, mixed> $colors
+     * @param array<string, mixed> $options
+     *
+     * @return list<string>
+     */
+    private static function hairOver(array $colors, array $options = []): array
+    {
+        $style = new Style([
+            'canvas' => ['width' => 100, 'height' => 100, 'elements' => []],
+            'colors' => $colors,
+        ]);
+        $picked = [];
+
+        for ($i = 0; $i < 60; $i++) {
+            $resolver = self::makeResolver($style, ['seed' => "min-contrast-$i", ...$options]);
+            array_push($picked, ...$resolver->color('hair'));
+        }
+
+        $picked = array_values(array_unique($picked));
+        sort($picked);
+
+        return $picked;
+    }
+
+    public function testMinContrastPicksAmongTheColorsThatPass(): void
+    {
+        $picked = self::hairOver([
+            'skin' => ['values' => ['#f4d7c3']],
+            'hair' => ['values' => self::PALETTE, 'minContrast' => ['skin' => 1.4]],
+        ]);
+
+        $this->assertSame(['#241d22', '#9b3025', '#b48c50'], $picked);
+    }
+
+    public function testMinContrastComparesAgainstEveryStopOfTheReference(): void
+    {
+        $picked = self::hairOver([
+            'skin' => ['values' => ['#f4d7c3', '#3b2219']],
+            'hair' => ['values' => self::PALETTE, 'minContrast' => ['skin' => 1.4]],
+        ], ['skinColorFill' => 'linear']);
+
+        $this->assertSame(['#9b3025', '#b48c50'], $picked);
+    }
+
+    public function testMinContrastUsesTheClosestColorWhenNonePasses(): void
+    {
+        $picked = self::hairOver([
+            'skin' => ['values' => ['#f4d7c3']],
+            'hair' => ['values' => self::PALETTE, 'minContrast' => ['skin' => 1.4]],
+        ], ['hairColor' => ['#f8e0c8', '#ffe8d0']]);
+
+        $this->assertSame(['#ffe8d0'], $picked);
+    }
+
+    public function testMinContrastHasNoEffectWhenTheReferenceHasNoColors(): void
+    {
+        foreach (['background', 'unknown'] as $ref) {
+            $picked = self::hairOver(['hair' => ['values' => self::PALETTE, 'minContrast' => [$ref => 21]]]);
+            $expected = self::PALETTE;
+            sort($expected);
+
+            $this->assertSame($expected, $picked);
+        }
+    }
+
+    public function testMinContrastAppliesToABackgroundSetByTheUser(): void
+    {
+        $picked = self::hairOver(
+            ['hair' => ['values' => self::PALETTE, 'minContrast' => ['background' => 4.5]]],
+            ['backgroundColor' => '#f4d7c3'],
+        );
+
+        $this->assertSame(['#241d22', '#9b3025'], $picked);
+    }
+
+    public function testMinContrastRequiresTheMinimumOfEveryReference(): void
+    {
+        foreach ([['skin' => 1.4, 'shirt' => 3], ['shirt' => 3, 'skin' => 1.4]] as $minContrast) {
+            $picked = self::hairOver([
+                'skin' => ['values' => ['#f4d7c3']],
+                'shirt' => ['values' => ['#241d22']],
+                'hair' => ['values' => self::PALETTE, 'minContrast' => $minContrast],
+            ]);
+
+            $this->assertSame(['#b48c50'], $picked);
+        }
+    }
+
+    public function testCircularMinContrastThrowsForTheNameThatSortsFirst(): void
+    {
+        $style = new Style([
+            'canvas' => ['width' => 100, 'height' => 100, 'elements' => []],
+            'colors' => [
+                'a' => ['values' => ['#000000'], 'minContrast' => ['c' => 2, 'b' => 2]],
+                'b' => ['values' => ['#ffffff'], 'notEqualTo' => ['a']],
+                'c' => ['values' => ['#ffffff'], 'notEqualTo' => ['a']],
+            ],
+        ]);
+        $resolver = self::makeResolver($style, ['seed' => 'circular-min-contrast-test']);
+
+        // Both: the failed attempt must not leave names on the stack.
+        foreach (['a' => ['a', 'b', 'a'], 'b' => ['b', 'a', 'b']] as $name => $chain) {
+            try {
+                $resolver->color($name);
+                $this->fail('Expected error');
+            } catch (CircularColorReferenceError $e) {
+                $this->assertSame($chain, $e->chain);
+            }
         }
     }
 
@@ -877,5 +1170,99 @@ class ResolverTest extends TestCase
         $value = $resolver->colorAngle('skin');
         $this->assertGreaterThanOrEqual(-90, $value);
         $this->assertLessThanOrEqual(90, $value);
+    }
+
+    // animationSpeed
+
+    public function testAnimationSpeedDefaultsToOne(): void
+    {
+        $resolver = self::makeResolver(self::minimalStyle());
+        $this->assertSame(1.0, $resolver->animationSpeed());
+        $this->assertSame(1.0, $resolver->animationSpeedFor('blink'));
+    }
+
+    public function testSharesTheGlobalFactorWithEveryTimeline(): void
+    {
+        $resolver = self::makeResolver(self::minimalStyle(), ['animationSpeed' => 2]);
+        $this->assertSame(2.0, $resolver->animationSpeedFor('blink'));
+        $this->assertSame(2.0, $resolver->animationSpeedFor(null));
+    }
+
+    public function testLetsANamedDelayWinOverTheGlobalOne(): void
+    {
+        $resolver = self::makeResolver(self::minimalStyle(), [
+            'animationDelay' => 1,
+            'blinkAnimationDelay' => -2,
+        ]);
+
+        $this->assertSame(1.0, $resolver->animationDelay());
+        $this->assertSame(-2.0, $resolver->animationDelayFor('blink'));
+        $this->assertSame(1.0, $resolver->animationDelayFor('sway'));
+        $this->assertSame(1.0, $resolver->animationDelayFor(null));
+        $this->assertSame(0.0, self::makeResolver(self::minimalStyle())->animationDelayFor('blink'));
+    }
+
+    public function testDrawsADelayRangeUnderItsOwnKeySeeded(): void
+    {
+        $options = ['seed' => 'x', 'animationDelay' => [0, 3], 'blinkAnimationDelay' => [0, 3]];
+        $resolver = self::makeResolver(self::minimalStyle(), $options);
+        $global = $resolver->animationDelay();
+        $blink = $resolver->animationDelayFor('blink');
+
+        $this->assertGreaterThanOrEqual(0, $global);
+        $this->assertLessThanOrEqual(3, $global);
+        $this->assertGreaterThanOrEqual(0, $blink);
+        $this->assertLessThanOrEqual(3, $blink);
+        $this->assertNotSame($global, $blink);
+        $this->assertSame($blink, self::makeResolver(self::minimalStyle(), $options)->animationDelayFor('blink'));
+    }
+
+    public function testLetsANamedSwitchWinOverTheGlobalOne(): void
+    {
+        $on = self::makeResolver(self::minimalStyle(), ['animation' => false, 'blinkAnimation' => true]);
+        $this->assertTrue($on->animationPlays('blink'));
+        $this->assertFalse($on->animationPlays('sway'));
+        $this->assertFalse($on->animationPlays(null));
+        $this->assertTrue($on->resolved()['blinkAnimation']);
+        $this->assertArrayNotHasKey('swayAnimation', $on->resolved());
+
+        $off = self::makeResolver(self::minimalStyle(), ['animation' => true, 'blinkAnimation' => false]);
+        $this->assertFalse($off->animationPlays('blink'));
+        $this->assertTrue($off->animationPlays('sway'));
+        $this->assertTrue($off->animationPlays(null));
+    }
+
+    public function testLetsTheSpecificOptionWinOverTheGlobalOne(): void
+    {
+        $resolver = self::makeResolver(self::minimalStyle(), [
+            'animationSpeed' => 0.5,
+            'blinkAnimationSpeed' => 2,
+        ]);
+
+        $this->assertSame(2.0, $resolver->animationSpeedFor('blink'));
+        $this->assertSame(0.5, $resolver->animationSpeedFor('sway'));
+        $this->assertSame(0.5, $resolver->animationSpeedFor(null));
+        $this->assertSame(2.0, $resolver->resolved()['blinkAnimationSpeed']);
+        $this->assertArrayNotHasKey('swayAnimationSpeed', $resolver->resolved());
+    }
+
+    public function testDrawsASpecificRangeUnderItsOwnKey(): void
+    {
+        $options = [
+            'seed' => 'x',
+            'blinkAnimationSpeed' => [0.5, 2],
+            'swayAnimationSpeed' => [0.5, 2],
+        ];
+        $resolver = self::makeResolver(self::minimalStyle(), $options);
+        $blink = $resolver->animationSpeedFor('blink');
+
+        $this->assertGreaterThanOrEqual(0.5, $blink);
+        $this->assertLessThanOrEqual(2, $blink);
+        $this->assertNotSame($blink, $resolver->animationSpeedFor('sway'));
+        $this->assertNotSame(
+            $blink,
+            self::makeResolver(self::minimalStyle(), ['seed' => 'x', 'animationSpeed' => [0.5, 2]])->animationSpeed(),
+        );
+        $this->assertSame($blink, self::makeResolver(self::minimalStyle(), $options)->animationSpeedFor('blink'));
     }
 }

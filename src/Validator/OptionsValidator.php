@@ -7,40 +7,20 @@ namespace DiceBear\Validator;
 use DiceBear\Error\OptionsValidationError;
 
 /**
- * Validates avatar options against the shared `options.json` schema.
+ * Validates avatar options. Runs {@see OptionsSchemaValidator}; the options
+ * need no checks beyond the schema.
  *
  * @internal
  */
-class OptionsValidator extends AbstractValidator
+class OptionsValidator
 {
     /**
-     * @inheritDoc
-     */
-    protected static function schemaFile(): string
-    {
-        return 'options.json';
-    }
-
-    /**
-     * @inheritDoc
+     * Validates the given options.
      *
-     * Empty arrays are coerced to `stdClass` so they validate as JSON objects
-     * rather than empty arrays.
+     * Throws an {@see OptionsValidationError} on failure.
      */
-    protected static function toObject(mixed $data): mixed
+    public static function validate(mixed $data): void
     {
-        if (!is_array($data)) {
-            return $data;
-        }
-
-        return empty($data) ? new \stdClass() : json_decode(json_encode($data));
-    }
-
-    /**
-     * @inheritDoc
-     */
-    protected static function throwError(array $details): never
-    {
-        throw new OptionsValidationError($details);
+        OptionsSchemaValidator::validate($data);
     }
 }
